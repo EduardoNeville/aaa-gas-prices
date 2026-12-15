@@ -1,305 +1,66 @@
-# AAA Gas Prices (`aaa-gas-prices`) — reverse-engineering brief
+# aaa-gas-prices — hosted server brief
 
-Generated 2026-12-14 from `~/projects/openoid/data/catalog.json` and
-`data/harvest/details.jsonl`. Everything below was measured from this host; re-verify before trusting it.
+Brief v1, 2026-12-15. Hosted service `aaa-gas-prices` on phalanx, registered at `https://gateway.openoid.eduardoneville.com` as provider `aaa-gas-prices`.
 
-## What the paid listing sells
+## Identity
+- provider id: `aaa-gas-prices`
+- directory: `~/projects/openoid-servers/aaa-gas-prices`
+- display name: AAA Gas Prices
+- replaces: the paid `aaa-gas-prices` catalog listing (13 endpoints, $0.01–$0.02/call, x402)
+- category: automotive
 
-National, state and metro fuel prices, price trends and EV charging costs from AAA.
+## Agent metadata
+- keywords: gas prices, gas price, fuel prices, diesel price, ev charging prices, national average gas price, state gas prices, metro gas prices, gas price news, regular unleaded price, premium gas price, cost per kwh, aaa gas prices
+- aliases: aaa, fuel price, petrol price, gasoline price, ev charging cost
+- not_for: no station-level or live fuel prices; no arbitrary date-range price time series (only yesterday/week/month/year comparisons and the news archive); no E85 at state or metro level; no record-high history over time; no routing or trip-cost data
 
-- catalog: **13 endpoints**, `access: x402`, billed x402 on eip155:8453, eip155:143
-- price range: 0.01 – 0.02 USD per call
-- the marketplace documents it at `https://parse.bot/marketplace/gasprices-aaa-com-api` — a generated scraper page, not an API
+## Endpoints
+13 endpoints, canonical ids `<provider>--<operation>` (`aaa_gas_prices--<operation>`; operation is the repo handler id with `~` removed, lowercased and `-` mapped to `_`). Example: `aaa_gas_prices--get_national_average`. Raw repo ids such as `aaa-gas-prices--~get_national_average` differ and are accepted by the gateway as aliases.
 
-## The origin
+Table generated from `handler.mjs`:
 
-- base URLs: `https://gasprices.aaa.com`
-- wall: none — public HTML
-
-| url | measured 2026-12-14 | note |
+| canonical id | name | one-line |
 |---|---|---|
-| `https://gasprices.aaa.com/` | 200 text/html 96895B | national averages table |
-| `https://gasprices.aaa.com/?state=CA` | 200 text/html 221924B | per-state table |
-| `https://gasprices.aaa.com/robots.txt` | 200 text/plain | one disallow: /wp-admin/ |
+| `aaa_gas_prices--get_ev_charging_prices` | Get EV charging prices | Returns national and per-state EV charging price data including cost per kWh and total charger counts for each state. |
+| `aaa_gas_prices--get_highest_recorded_prices` | Get record high prices | Returns all-time highest recorded average gas prices for a specific state or nationally. |
+| `aaa_gas_prices--get_lowest_metro_prices` | Get lowest metro prices | Returns metro areas within a state sorted by lowest regular gas price ascending. |
+| `aaa_gas_prices--get_lowest_state_prices` | Get lowest state prices | Returns all states sorted by lowest average regular gas price ascending. |
+| `aaa_gas_prices--get_metro_prices_by_state` | Get metro prices by state | Returns gas price data for all metro/city areas within a given state, including current and historical prices (yesterday, week ago, month ago, year… |
+| `aaa_gas_prices--get_national_average` | Get national average | Returns today's AAA national average gas price for all fuel grades (Regular, Mid-Grade, Premium, Diesel) with historical comparisons to yesterday… |
+| `aaa_gas_prices--get_news_article_detail` | Get fuel news article | Returns the full content of a specific news article identified by its URL slug. |
+| `aaa_gas_prices--get_news_articles` | List fuel news | Returns recent AAA gas price news articles with pagination support. |
+| `aaa_gas_prices--get_price_change_by_metro` | Get price change by metro | Returns price changes for all metro areas within a given state, showing the difference between current and historical prices for each fuel grade. |
+| `aaa_gas_prices--get_price_change_by_state` | Get price change by state | Returns the price change (delta) for a state between the current price and historical averages (day, week, month, year) for all fuel grades. |
+| `aaa_gas_prices--get_state_gas_prices` | Get state gas prices | Returns current average gas prices for all 50 US states plus DC across all four fuel grades (Regular, Mid-Grade, Premium, Diesel). |
+| `aaa_gas_prices--get_state_price_details` | Get state price detail | Returns detailed gas price data for a specific state including current prices for all fuel grades, historical averages (yesterday, week ago, month… |
+| `aaa_gas_prices--search_news_articles` | search_news_articles | Searches the AAA gas price news archive (weekly national reports and state-specific releases going back years) by keyword, optionally restricted to… |
 
-## What the workspace already verified
+## Runtime contract
+- `PORT` env (server defaults 8080; container sets it explicitly); bind `0.0.0.0` via `HOST` (default `0.0.0.0`)
+- `GET /health` → `{"ok":true,"provider":"aaa-gas-prices","endpoints":13}`
+- `GET /openapi.json` → OpenAPI 3.1.0, one GET path per operation (`/<operation>`), operationId is the repo endpoint id, 200 schema `{ok,endpoint,data}`
+- `POST /v1/run` `{"endpoint":"<raw repo id>","input":{…}}` → `{"ok":true,"endpoint","data"}` or `{"ok":false,"error":{"code","message"}}`; status 400 `invalid_input`/`stale_input`, 404 `not_found`/unknown endpoint, 429 `rate_limited`, else 502; body limit 64 KiB; upstream fetch timeout 25 s
+- 5-minute in-process cache for identical pages, LRU cap 24 pages, single-flight per URL; live origin fetches paced at least 1 s apart
 
-- verdict: **keyed_free** — National/state/metro gas prices (all grades), EV charging prices, historical trends, news
+## Upstream
+- `https://gasprices.aaa.com`: public HTML pages (`/`, `/?state=XX`, `/state-gas-price-averages/`, `/ev-charging-prices/`) plus the WordPress REST route `/wp-json/wp/v2/posts`
+- sends `User-Agent: OpenoidGasPrices/0.1 (+https://openoid.eduardoneville.com)`
+- `robots.txt` disallows only `/wp-admin/` and asks for a 10 s crawl delay; live fetches are paced (1 s gap), cached and single-flighted; AAA terms apply to the data, no resale
+- quirks: values are parsed from published HTML, missing values are `null`/omitted rather than guessed; the EV page publishes no date so EV responses carry no `as_of`; record tables cover regular and diesel only; E85 appears only in the national average table
 
-- `keyless` AAA Gas Prices WordPress API — https://gasprices.aaa.com/wp-json/wp/v2/posts (200, 7436B) Public WP REST API. Gas prices embedded in HTML content of news posts. Requires parsing. Structured state averages page also scrapeable at /state-gas-price-averages/.
-- `derived` AAA State Gas Price Averages Page — https://gasprices.aaa.com/state-gas-price-averages/ (200, 96614B) HTML table with all 50 states + DC current averages. Scrapeable but fragile. No CORS/API.
+## Secrets
+None. Keyless.
 
-## The specification you must reproduce
+## Hosting
+- compose service `aaa-gas-prices` in `openoid-gateway/deploy/docker-compose.yml` (project `openoid-gateway`), internal port 8080, `HOST=0.0.0.0`, `PORT=8080`, healthcheck `/health`
+- image `ghcr.io/eduardoneville/openoid-servers:${OPENOID_GW_TAG:-latest}`, `restart: unless-stopped`, 192 MiB RAM / 0.5 CPU cap
+- backend URL `http://aaa-gas-prices:8080` on `openoid-gw-net`; gateway route `https://gateway.openoid.eduardoneville.com` (`/v1/run`, `/mcp`), keyless
+- update: pull the new image tag and recreate the service with `docker compose -f deploy/docker-compose.yml up -d aaa-gas-prices`
 
-### `aaa-gas-prices--~get_ev_charging_prices`
-- **Get EV charging prices** — `GET /get_ev_charging_prices`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns national and per-state EV charging price data including cost per kWh and total charger counts for each state. Data sourced from a public Google Sheets dataset maintained by AAA.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": true,
-  "type": "object",
-  "properties": {}
- }
-}
-```
-### `aaa-gas-prices--~get_highest_recorded_prices`
-- **Get record high prices** — `GET /get_highest_recorded_prices`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns all-time highest recorded average gas prices for a specific state or nationally. If no state_code is provided, returns national records. Results include fuel type, record price, and the date it was recorded.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": false,
-  "type": "object",
-  "properties": {
-   "state_code": {
-    "description": "Two-letter US state code (e.g. TX, CA). Omitting returns national highest recorded prices.",
-    "type": "string"
-   }
-  }
- }
-}
-```
-### `aaa-gas-prices--~get_lowest_metro_prices`
-- **Get lowest metro prices** — `GET /get_lowest_metro_prices`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns metro areas within a state sorted by lowest regular gas price ascending. Useful for finding the cheapest metros within a state.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": false,
-  "type": "object",
-  "properties": {
-   "state_code": {
-    "description": "Two-letter US state code (e.g. TX, CA, NY, FL). All 50 states and DC are supported.",
-    "type": "string"
-   }
-  },
-  "required": [
-   "state_code"
-  ]
- }
-}
-```
-### `aaa-gas-prices--~get_lowest_state_prices`
-- **Get lowest state prices** — `GET /get_lowest_state_prices`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns all states sorted by lowest average regular gas price ascending. Useful for identifying the cheapest states for gasoline.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": true,
-  "type": "object",
-  "properties": {}
- }
-}
-```
-### `aaa-gas-prices--~get_metro_prices_by_state`
-- **Get metro prices by state** — `GET /get_metro_prices_by_state`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns gas price data for all metro/city areas within a given state, including current and historical prices (yesterday, week ago, month ago, year ago) for all fuel grades. Each metro includes top-level regular/mid_grade/premium/diesel current prices for convenience.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": false,
-  "type": "object",
-  "properties": {
-   "state_code": {
-    "description": "Two-letter US state code (e.g. TX, CA, NY, FL). All 50 states and DC are supported.",
-    "type": "string"
-   }
-  },
-  "required": [
-   "state_code"
-  ]
- }
-}
-```
-### `aaa-gas-prices--~get_national_average`
-- **Get national average** — `GET /get_national_average`
-- price: $0.0200 (fixed), category `automotive`, tags `data`
-- Returns today's AAA national average gas price for all fuel grades (Regular, Mid-Grade, Premium, Diesel) with historical comparisons to yesterday, one week ago, one month ago, and one year ago. Includes the date the prices were recorded.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": true,
-  "type": "object",
-  "properties": {}
- }
-}
-```
-### `aaa-gas-prices--~get_news_article_detail`
-- **Get fuel news article** — `GET /get_news_article_detail`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns the full content of a specific news article identified by its URL slug. The slug is obtainable from get_news_articles results.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": false,
-  "type": "object",
-  "properties": {
-   "slug": {
-    "description": "Article URL slug (e.g. national-gas-average-drops-nearly-20-cents-in-one-week). Obtainable from get_news_articles results.",
-    "type": "string"
-   }
-  },
-  "required": [
-   "slug"
-  ]
- }
-}
-```
-### `aaa-gas-prices--~get_news_articles`
-- **List fuel news** — `GET /get_news_articles`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns recent AAA gas price news articles with pagination support. Results include article title, publication date, excerpt, slug, and link. Uses WordPress REST API.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": false,
-  "type": "object",
-  "properties": {
-   "limit": {
-    "description": "Maximum number of articles per page.",
-    "type": "integer"
-   },
-   "page": {
-    "description": "Page number for pagination.",
-    "type": "integer"
-   }
-  }
- }
-}
-```
-### `aaa-gas-prices--~get_price_change_by_metro`
-- **Get price change by metro** — `GET /get_price_change_by_metro`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns price changes for all metro areas within a given state, showing the difference between current and historical prices for each fuel grade. Includes yesterday_change, week_ago_change, month_ago_change, and year_ago_change.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": false,
-  "type": "object",
-  "properties": {
-   "state_code": {
-    "description": "Two-letter US state code (e.g. TX, CA, NY, FL). All 50 states and DC are supported.",
-    "type": "string"
-   }
-  },
-  "required": [
-   "state_code"
-  ]
- }
-}
-```
-### `aaa-gas-prices--~get_price_change_by_state`
-- **Get price change by state** — `GET /get_price_change_by_state`
-- price: $0.0200 (fixed), category `automotive`, tags `data`
-- Returns the price change (delta) for a state between the current price and historical averages (day, week, month, year) for all fuel grades. Positive values indicate prices have risen; negative values indicate prices have fallen.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": false,
-  "type": "object",
-  "properties": {
-   "state_code": {
-    "description": "Two-letter US state code (e.g. TX, CA, NY, FL). All 50 states and DC are supported.",
-    "type": "string"
-   }
-  },
-  "required": [
-   "state_code"
-  ]
- }
-}
-```
-### `aaa-gas-prices--~get_state_gas_prices`
-- **Get state gas prices** — `GET /get_state_gas_prices`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns current average gas prices for all 50 US states plus DC across all four fuel grades (Regular, Mid-Grade, Premium, Diesel). States are listed in alphabetical order by full state name.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": true,
-  "type": "object",
-  "properties": {}
- }
-}
-```
-### `aaa-gas-prices--~get_state_price_details`
-- **Get state price detail** — `GET /get_state_price_details`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Returns detailed gas price data for a specific state including current prices for all fuel grades, historical averages (yesterday, week ago, month ago, year ago), and all-time highest recorded prices with their dates.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": false,
-  "type": "object",
-  "properties": {
-   "state_code": {
-    "description": "Two-letter US state code (e.g. TX, CA, NY, FL). All 50 states and DC are supported.",
-    "type": "string"
-   }
-  },
-  "required": [
-   "state_code"
-  ]
- }
-}
-```
-### `aaa-gas-prices--~search_news_articles`
-- **search_news_articles** — `GET /search_news_articles`
-- price: $0.0100 (fixed), category `automotive`, tags `data`
-- Searches the AAA gas price news archive (weekly national reports and state-specific releases going back years) by keyword, optionally restricted to a publication date range, and returns one page of matching articles newest-first by default. This is the site's only record of past prices beyond the yesterday/week/month/year comparisons: searching a state name (for example 'Indiana') with a start_date of 2021-01-01 returns every report since 2021 that mentions that state; read the full text with get_news_article_detail using each result's slug. One request per call; page and limit control pagination (limit 1-100, defaults page 1 / limit 10), total_posts and total_pages give the size of the whole match set and has_more tells whether a later page exists. A page beyond the last returns an empty articles list with has_more=false. Malformed dates (not YYYY-MM-DD), a non-asc/desc order, or an out-of-range page/limit return a stale_input error before any request is made.
-- input spec (ODP, verbatim):
-```json
-{
- "queryParams": {
-  "additionalProperties": false,
-  "type": "object",
-  "properties": {
-   "end_date": {
-    "description": "Latest publication date to include, ISO date YYYY-MM-DD (inclusive). Omitting places no upper bound, i.e. results run until now.",
-    "type": "string"
-   },
-   "query": {
-    "description": "Keyword or phrase to search article titles and bodies for, e.g. a state name such as Indiana.",
-    "type": "string"
-   },
-   "limit": {
-    "description": "Articles per page, 1 to 100.",
-    "type": "integer"
-   },
-   "page": {
-    "description": "1-based page number of the match set.",
-    "type": "integer"
-   },
-   "order": {
-    "description": "Sort direction by publication date.",
-    "type": "string"
-   },
-   "start_date": {
-    "description": "Earliest publication date to include, ISO date YYYY-MM-DD (inclusive). Omitting places no lower bound.",
-    "type": "string"
-   }
-  },
-  "required": [
-   "query"
-  ]
- }
-}
-```
+## Verification
+- `node test/smoke.mjs` → live origin, prints `120 ok` and exits 0
+- contract check: `/health` reports 13 endpoints; `/openapi.json` lists 13 operations; `POST /v1/run` with `{"endpoint":"aaa-gas-prices--~get_national_average","input":{}}` returns numeric `data.grades.regular.current` (through the gateway use canonical `aaa_gas_prices--get_national_average`)
+- the gateway registers the provider from `/health` + `/openapi.json`; both pass before deploy
+
+## Pointers
+`UPSTREAM.md` (reverse-engineering brief, input specs), `README.md` (run it, measured gaps vs paid), `AGENTS.md` (rules for editing this repo).
