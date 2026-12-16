@@ -285,7 +285,8 @@ https.get = (...args) => {
 };
 
 // ---------------------------------------------------------------- dns stub
-const STUB_IP = '192.0.2.10';
+// Public address so the SSRF guard accepts the stub; 192.0.2.0/24 is TEST-NET-1.
+const STUB_IP = '93.184.216.34';
 const dns = require('node:dns');
 const dnsPromises = require('node:dns/promises');
 const origLookup = dns.lookup;
