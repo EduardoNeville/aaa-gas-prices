@@ -23,7 +23,7 @@ curl -s localhost:8080/v1/run -H 'content-type: application/json' \
 
 ## What is missing versus the paid version
 
-- **Freshness is AAA's.** Everything is parsed from AAA's published HTML, so it is only as current as the page, and the site asks crawlers for a 10s delay (`robots.txt`). Responses are cached for five minutes (LRU cap 24 pages), concurrent calls for the same URL share one fetch, and live fetches are queued behind a one-second start gap instead of crawling.
+- **Freshness is AAA's.** Everything is parsed from AAA's published HTML, so it is only as current as the page, and the site asks crawlers for a 10s delay (`robots.txt`). Responses are cached for five minutes (LRU cap 24 pages), concurrent calls for the same URL share one fetch, and live fetches are queued behind a one-second start gap instead of crawling. Fetches are IP-pinned with SSRF validation on every hop (at most 5 re-validated redirects), responses are capped at 2 MB, and the upstream deadline is 15 s under the gateway's 25 s request budget.
 - **No E85 at state or metro level** and **no E85 record highs**. E85 appears only in the national average table.
 - **Record highs are partial:** regular and diesel only, and only the current all-time record per fuel — AAA publishes no history of records over time.
 - **EV data has no date and no history.** AAA states historical EV price data is not available, so the response deliberately has no `as_of`.

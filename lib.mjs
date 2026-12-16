@@ -1,5 +1,11 @@
 // Shared origin access and page parsers for gasprices.aaa.com.
 // Everything here was measured against the live site on 2026-12-14; no npm deps.
+import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
+
 export class ToolError extends Error {
   constructor(code, message) {
     super(message);
@@ -7,7 +13,7 @@ export class ToolError extends Error {
   }
 }
 
-const UA = 'OpenoidGasPrices/0.1 (+https://openoid.eduardoneville.com)';
+const UA = 'OpenoidGasPrices/0.1 (+https://openoid.dev)';
 export const ORIGIN = 'https://gasprices.aaa.com';
 
 // robots.txt allows everything except /wp-admin/ and asks for a 10s crawl delay,
@@ -17,6 +23,11 @@ const TTL_MS = 5 * 60_000;
 // reads in one request burst and bounds memory (LRU by insertion order).
 const MAX_ENTRIES = 24;
 const MIN_GAP_MS = 1000;
+// 15 s fetch + worst-case 1 s pacing wait leaves headroom under the gateway's 25 s request timeout.
+export const FETCH_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_BYTES = 2_000_000;
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const cache = new Map();
 const inflight = new Map();
 let lastAt = 0;
@@ -41,6 +52,322 @@ function cacheSet(url, entry) {
   if (cache.size > MAX_ENTRIES) cache.delete(cache.keys().next().value);
 }
 
+const asFetchFailure = (e) => new ToolError('fetch_failure', `${e?.name || 'Error'}: ${e?.message || String(e)}`);
+const timeoutError = () => Object.assign(new Error(`upstream fetch timed out after ${FETCH_TIMEOUT_MS} ms`), { name: 'TimeoutError' });
+
+function parseIPv4(address) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address);
+  if (!m) return null;
+  const bytes = m.slice(1).map(Number);
+  return bytes.every((n, i) => n <= 255 && String(n) === m[i + 1]) ? bytes : null;
+}
+
+function parseIPv6(address) {
+  let s = address;
+  if (!s || s.includes('%')) return null;
+  const lastColon = s.lastIndexOf(':');
+  if (lastColon >= 0 && s.slice(lastColon + 1).includes('.')) {
+    const v4 = parseIPv4(s.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const parts = (part) => (part === '' ? [] : part.split(':'));
+  const left = parts(halves[0]);
+  const right = halves.length === 2 ? parts(halves[1]) : [];
+  if (![...left, ...right].every((g) => /^[0-9a-f]{1,4}$/i.test(g))) return null;
+  let groups;
+  if (halves.length === 2) {
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    groups = left;
+  }
+  const bytes = [];
+  for (const group of groups) {
+    const n = parseInt(group, 16);
+    bytes.push((n >> 8) & 0xff, n & 0xff);
+  }
+  return bytes;
+}
+
+function blockedIPv4([a, b, c]) {
+  return (
+    a === 0 || // 0.0.0.0/8 "this network"
+    a === 10 || // private
+    (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64.0.0/10
+    a === 127 || // loopback
+    (a === 169 && b === 254) || // link-local + cloud metadata
+    (a === 172 && b >= 16 && b <= 31) || // private
+    (a === 192 && b === 168) || // private
+    (a === 192 && b === 0 && c === 0) || // IETF protocol assignments
+    (a === 192 && b === 0 && c === 2) || // TEST-NET-1
+    (a === 192 && b === 88 && c === 99) || // 6to4 relay
+    (a === 198 && (b === 18 || b === 19)) || // benchmarking 198.18.0.0/15
+    (a === 198 && b === 51 && c === 100) || // TEST-NET-2
+    (a === 203 && b === 0 && c === 113) || // TEST-NET-3
+    a >= 224 // multicast 224.0.0.0/4, reserved 240.0.0.0/4 and broadcast
+  );
+}
+
+function blockedIPv6(bytes) {
+  const zero = (from, to) => bytes.slice(from, to).every((b) => b === 0);
+  // IPv4-mapped ::ffff:0:0/96 (dotted or hex forms parse to the same bytes).
+  if (zero(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) return blockedIPv4(bytes.slice(12));
+  // Unspecified, loopback and IPv4-compatible ::/96 -- never routable targets.
+  if (zero(0, 12)) return true;
+  // NAT64 64:ff9b::/96 embeds an IPv4 address.
+  if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && zero(4, 12)) {
+    return blockedIPv4(bytes.slice(12));
+  }
+  // 6to4 2002::/16 embeds an IPv4 address in bytes 2..5.
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) return blockedIPv4(bytes.slice(2, 6));
+  if ((bytes[0] & 0xfe) === 0xfc) return true; // unique local fc00::/7
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true; // link-local fe80::/10
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) return true; // site-local fec0::/10
+  if (bytes[0] === 0xff) return true; // multicast ff00::/8
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true; // documentation
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) return true; // Teredo
+  // Only global unicast 2000::/3 remains allowed.
+  return (bytes[0] & 0xe0) !== 0x20;
+}
+
+function isBlockedAddress(address) {
+  const family = net.isIP(address);
+  if (family === 4) {
+    const bytes = parseIPv4(address);
+    return !bytes || blockedIPv4(bytes);
+  }
+  if (family === 6) {
+    const bytes = parseIPv6(address);
+    return !bytes || blockedIPv6(bytes);
+  }
+  return true;
+}
+
+function pinnedLookup(address, family) {
+  return (_hostname, options, callback) => {
+    let opts = options;
+    let cb = callback;
+    if (typeof opts === 'function') {
+      cb = opts;
+      opts = {};
+    }
+    if (opts?.all) cb(null, [{ address, family }]);
+    else cb(null, address, family);
+  };
+}
+
+async function resolveTarget(rawUrl, deadline) {
+  if (Date.now() >= deadline) throw asFetchFailure(timeoutError());
+  let url;
+  try {
+    url = rawUrl instanceof URL ? new URL(rawUrl.href) : new URL(rawUrl);
+  } catch {
+    throw new ToolError('upstream_error', 'invalid upstream URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new ToolError('upstream_error', `blocked upstream protocol ${url.protocol.replace(':', '')}`);
+  }
+  if (url.username || url.password) {
+    throw new ToolError('upstream_error', 'blocked upstream URL with credentials');
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, '');
+  if (!hostname) throw new ToolError('upstream_error', 'upstream URL is missing a hostname');
+
+  const literal = net.isIP(hostname);
+  let address;
+  let family;
+  if (literal) {
+    if (isBlockedAddress(hostname)) {
+      throw new ToolError('upstream_error', `blocked non-public upstream address ${hostname}`);
+    }
+    address = hostname;
+    family = literal;
+  } else {
+    let results;
+    try {
+      results = await dns.lookup(hostname, { all: true });
+    } catch (e) {
+      throw asFetchFailure(e);
+    }
+    if (Date.now() >= deadline) throw asFetchFailure(timeoutError());
+    if (!Array.isArray(results) || results.length === 0) {
+      throw asFetchFailure(new Error(`no addresses resolved for ${hostname}`));
+    }
+    for (const result of results) {
+      if (!result || typeof result.address !== 'string' || isBlockedAddress(result.address)) {
+        throw new ToolError('upstream_error', `blocked non-public upstream address for ${hostname}`);
+      }
+    }
+    address = results[0].address;
+    family = results[0].family ?? net.isIP(address);
+  }
+  return { url, hostname, address, family };
+}
+
+function normalizeHeaders(raw) {
+  const out = {};
+  for (const [key, value] of Object.entries(raw || {})) {
+    out[key.toLowerCase()] = Array.isArray(value) ? value.join(', ') : String(value);
+  }
+  return out;
+}
+
+function decodeBody(buffer, encodingHeader) {
+  const encoding = String(encodingHeader || '').trim().toLowerCase();
+  if (!encoding || encoding === 'identity') return buffer.toString('utf8');
+  const opts = { maxOutputLength: MAX_RESPONSE_BYTES };
+  let out;
+  try {
+    if (encoding === 'gzip' || encoding === 'x-gzip') out = gunzipSync(buffer, opts);
+    else if (encoding === 'deflate') out = inflateSync(buffer, opts);
+    else if (encoding === 'br') out = brotliDecompressSync(buffer, opts);
+    else throw new ToolError('upstream_error', `unsupported upstream content-encoding ${JSON.stringify(encoding.slice(0, 40))}`);
+  } catch (e) {
+    if (e instanceof ToolError) throw e;
+    if (e?.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new ToolError('upstream_error', `upstream response exceeded ${MAX_RESPONSE_BYTES} bytes after ${encoding} decode`);
+    }
+    throw new ToolError('upstream_error', `upstream response could not be decoded (${encoding})`);
+  }
+  if (out.length > MAX_RESPONSE_BYTES) {
+    throw new ToolError('upstream_error', `upstream response exceeded ${MAX_RESPONSE_BYTES} bytes after ${encoding} decode`);
+  }
+  return out.toString('utf8');
+}
+
+function readBody(res) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let finished = false;
+    const fail = (err) => {
+      if (finished) return;
+      finished = true;
+      res.destroy?.();
+      reject(err instanceof ToolError ? err : asFetchFailure(err));
+    };
+    res.on('data', (chunk) => {
+      if (finished) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
+      if (size > MAX_RESPONSE_BYTES) {
+        fail(new ToolError('upstream_error', `upstream response exceeded ${MAX_RESPONSE_BYTES} bytes`));
+        return;
+      }
+      chunks.push(buf);
+    });
+    res.on('end', () => {
+      if (finished) return;
+      finished = true;
+      try {
+        resolve(decodeBody(Buffer.concat(chunks), res.headers?.['content-encoding']));
+      } catch (e) {
+        reject(e instanceof ToolError ? e : new ToolError('upstream_error', 'upstream response could not be decoded'));
+      }
+    });
+    res.on('error', (e) => fail(e));
+    res.on('aborted', () => fail(new Error('upstream response aborted')));
+  });
+}
+
+function requestHop({ url, hostname, address, family }, headers, deadline) {
+  return new Promise((resolve, reject) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      reject(asFetchFailure(timeoutError()));
+      return;
+    }
+    const transport = url.protocol === 'https:' ? https : http;
+    const options = {
+      host: hostname,
+      port: url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80,
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      headers: { host: url.host, ...headers },
+      lookup: pinnedLookup(address, family),
+      agent: false,
+    };
+    if (url.protocol === 'https:' && !net.isIP(hostname)) options.servername = hostname;
+
+    let settled = false;
+    let req;
+    let res;
+    let timer;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      res?.destroy?.();
+      req?.destroy?.();
+      reject(err instanceof ToolError ? err : asFetchFailure(err));
+    };
+    timer = setTimeout(() => fail(timeoutError()), remaining);
+    try {
+      req = transport.request(options, (response) => {
+        if (settled) {
+          response.on?.('error', () => {});
+          response.destroy?.();
+          return;
+        }
+        res = response;
+        const status = response.statusCode || 0;
+        const responseHeaders = normalizeHeaders(response.headers);
+        if (REDIRECT_STATUS.has(status) && responseHeaders.location) {
+          response.on?.('error', () => {});
+          response.destroy?.();
+          settled = true;
+          clearTimeout(timer);
+          resolve({ status, headers: responseHeaders, body: '', location: responseHeaders.location });
+          return;
+        }
+        readBody(response).then(
+          (body) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve({ status, headers: responseHeaders, body, location: null });
+          },
+          (err) => fail(err),
+        );
+      });
+    } catch (e) {
+      fail(e);
+      return;
+    }
+    req.on('error', (e) => fail(e));
+    req.end();
+  });
+}
+
+async function requestText(url, headers, deadline) {
+  let current = url;
+  let redirects = 0;
+  while (true) {
+    const target = await resolveTarget(current, deadline);
+    const res = await requestHop(target, headers, deadline);
+    if (REDIRECT_STATUS.has(res.status) && res.location) {
+      if (redirects >= MAX_REDIRECTS) {
+        throw new ToolError('upstream_error', `too many upstream redirects (max ${MAX_REDIRECTS})`);
+      }
+      redirects += 1;
+      try {
+        current = new URL(res.location, target.url);
+      } catch {
+        throw new ToolError('upstream_error', 'upstream redirect has an invalid Location header');
+      }
+      continue;
+    }
+    return { status: res.status, headers: res.headers, url: target.url.href, text: res.body };
+  }
+}
+
 export async function fetchText(url, accept = 'text/html,*/*') {
   const hit = cache.get(url);
   if (hit && Date.now() - hit.at < TTL_MS) {
@@ -51,17 +378,14 @@ export async function fetchText(url, accept = 'text/html,*/*') {
   if (inflight.has(url)) return inflight.get(url);
 
   const run = paced(async () => {
-    const res = await fetch(url, {
-      redirect: 'follow',
-      headers: { 'user-agent': UA, accept },
-      signal: AbortSignal.timeout(25_000),
-    }).catch((e) => { throw new ToolError('fetch_failure', `${e.name}: ${e.message}`); });
-    const text = await res.text();
+    const deadline = Date.now() + FETCH_TIMEOUT_MS;
+    const res = await requestText(url, { 'user-agent': UA, accept, 'accept-encoding': 'gzip, deflate, br' }, deadline);
     if (res.status >= 400) {
       const code = res.status === 404 ? 'not_found' : res.status === 429 ? 'rate_limited' : 'upstream_error';
-      throw new ToolError(code, `upstream responded ${res.status}: ${text.replace(/\s+/g, ' ').trim().slice(0, 200)}`);
+      const snippet = String(res.text).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+      throw new ToolError(code, `upstream responded ${res.status}: ${snippet}`);
     }
-    const entry = { at: Date.now(), url: res.url || url, text, headers: Object.fromEntries(res.headers) };
+    const entry = { at: Date.now(), url: res.url, text: res.text, headers: res.headers };
     cacheSet(url, entry);
     return entry;
   });

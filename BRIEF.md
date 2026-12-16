@@ -39,12 +39,13 @@ Table generated from `handler.mjs`:
 - `PORT` env (server defaults 8080; container sets it explicitly); bind `0.0.0.0` via `HOST` (default `0.0.0.0`)
 - `GET /health` → `{"ok":true,"provider":"aaa-gas-prices","endpoints":13}`
 - `GET /openapi.json` → OpenAPI 3.1.0, one GET path per operation (`/<operation>`), operationId is the repo endpoint id, 200 schema `{ok,endpoint,data}`
-- `POST /v1/run` `{"endpoint":"<raw repo id>","input":{…}}` → `{"ok":true,"endpoint","data"}` or `{"ok":false,"error":{"code","message"}}`; status 400 `invalid_input`/`stale_input`, 404 `not_found`/unknown endpoint, 429 `rate_limited`, else 502; body limit 64 KiB; upstream fetch timeout 25 s
+- `POST /v1/run` `{"endpoint":"<raw repo id>","input":{…}}` → `{"ok":true,"endpoint","data"}` or `{"ok":false,"error":{"code","message"}}`; status 400 `invalid_input`/`stale_input`, 404 `not_found`/unknown endpoint, 429 `rate_limited`, else 502; body limit 64 KiB; upstream fetch timeout 15 s (worst-case ~16 s with the 1 s pacing wait, under the gateway 25 s request timeout)
 - 5-minute in-process cache for identical pages, LRU cap 24 pages, single-flight per URL; live origin fetches paced at least 1 s apart
 
 ## Upstream
 - `https://gasprices.aaa.com`: public HTML pages (`/`, `/?state=XX`, `/state-gas-price-averages/`, `/ev-charging-prices/`) plus the WordPress REST route `/wp-json/wp/v2/posts`
-- sends `User-Agent: OpenoidGasPrices/0.1 (+https://openoid.eduardoneville.com)`
+- sends `User-Agent: OpenoidGasPrices/0.1 (+https://openoid.dev)`
+- fetches are IP-pinned: each hop resolves DNS once (`all: true`), rejects private/loopback/link-local/CGNAT/metadata/multicast/reserved addresses (IPv4, IPv6 and IPv4-mapped), connects to the validated IP while preserving the original Host header and TLS servername, follows at most 5 redirects with every Location hop re-resolved and re-validated, caps responses at 2 MB and decodes gzip/deflate/br
 - `robots.txt` disallows only `/wp-admin/` and asks for a 10 s crawl delay; live fetches are paced (1 s gap), cached and single-flighted; AAA terms apply to the data, no resale
 - quirks: values are parsed from published HTML, missing values are `null`/omitted rather than guessed; the EV page publishes no date so EV responses carry no `as_of`; record tables cover regular and diesel only; E85 appears only in the national average table
 
