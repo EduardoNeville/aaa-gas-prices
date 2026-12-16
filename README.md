@@ -11,6 +11,8 @@ Node 22+, no dependencies.
 ```sh
 node server.mjs                 # listens on $HOST:$PORT (defaults 0.0.0.0:8080)
 node test/smoke.mjs             # live smoke test, prints "120 ok"
+node test/cache.mjs             # offline cache/pacing check, prints "cache ok"
+node test/contract.mjs          # offline contract/error check, prints "contract ok"
 ```
 
 ```sh
