@@ -1,6 +1,6 @@
 # aaa-gas-prices — hosted server brief
 
-Brief v1, 2026-12-15. Hosted service `aaa-gas-prices` on phalanx, registered at `https://gateway.openoid.eduardoneville.com` as provider `aaa-gas-prices`.
+Brief v1.1, 2026-12-16. Hosted service `aaa-gas-prices` on phalanx, registered at `https://gateway.openoid.dev` as provider `aaa-gas-prices` (domain migration 2026-12-16; old `gateway.openoid.eduardoneville.com` is retired).
 
 ## Identity
 - provider id: `aaa-gas-prices`
@@ -52,10 +52,10 @@ Table generated from `handler.mjs`:
 None. Keyless.
 
 ## Hosting
-- compose service `aaa-gas-prices` in `openoid-gateway/deploy/docker-compose.yml` (project `openoid-gateway`), internal port 8080, `HOST=0.0.0.0`, `PORT=8080`, healthcheck `/health`
-- image `ghcr.io/eduardoneville/openoid-servers:${OPENOID_GW_TAG:-latest}`, `restart: unless-stopped`, 192 MiB RAM / 0.5 CPU cap
-- backend URL `http://aaa-gas-prices:8080` on `openoid-gw-net`; gateway route `https://gateway.openoid.eduardoneville.com` (`/v1/run`, `/mcp`), keyless
-- update: pull the new image tag and recreate the service with `docker compose -f deploy/docker-compose.yml up -d aaa-gas-prices`
+- compose service `aaa-gas-prices` in `openoid-gateway/deploy/docker-compose.yml` (project `openoid-gateway`), internal port 8080, `HOST=0.0.0.0`, `PORT=8080`, image healthcheck `/health`
+- image `ghcr.io/eduardoneville/openoid-servers:${OPENOID_GW_TAG:-latest}` (local tag built on phalanx by the openoid-gateway deploy, not pushed to or pulled from GHCR); `restart: unless-stopped`, `no-new-privileges`, `cap_drop: ALL`, 192 MiB RAM / 0.5 CPU cap, json-file logs 10 MB × 3
+- backend URL `http://aaa-gas-prices:8080` on `openoid-gw-net`; gateway route `https://gateway.openoid.dev` (`/v1/run`, `/mcp`), keyless
+- deploy: bump the `servers/aaa-gas-prices` submodule in `openoid-gateway` and push/deploy openoid-gateway; `.github/workflows/deploy.yml` on phalanx builds both images locally with `docker build` (no GHCR push/pull) and runs `docker compose -f deploy/docker-compose.yml up -d --wait`, recreating the service
 
 ## Verification
 - `node test/smoke.mjs` → live origin, prints `120 ok` and exits 0
