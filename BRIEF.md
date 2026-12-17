@@ -59,6 +59,7 @@ None. Keyless.
 
 ## Verification
 - `node test/smoke.mjs` → live origin, prints `120 ok` and exits 0
+- `node test/contract.mjs` → offline (stubbed upstream), prints `contract ok` and exits 0
 - contract check: `/health` reports 13 endpoints; `/openapi.json` lists 13 operations; `POST /v1/run` with `{"endpoint":"aaa-gas-prices--~get_national_average","input":{}}` returns numeric `data.grades.regular.current` (through the gateway use canonical `aaa_gas_prices--get_national_average`)
 - the gateway registers the provider from `/health` + `/openapi.json`; both pass before deploy
 
